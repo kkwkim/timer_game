@@ -1,6 +1,6 @@
-import 'dart:async';
-import 'package:flutter/foundation.dart' show kIsWeb;
+﻿import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   runApp(const TimerGameApp());
@@ -26,6 +26,68 @@ class TimerGamePage extends StatefulWidget {
 }
 
 class _TimerGamePageState extends State<TimerGamePage> {
+  // ---------------- USER DATA ----------------
+  String? nickname;
+
+  int totalScore = 0;   // 누적 점수(계정/결제/랭킹 기반으로 확장)
+  int totalPoint = 0;   // 누적 포인트(추후 이벤트/상품/결제용)
+  int currentGameScore = 0; // 이번 도전(3회/5회)에서 얻은 점수
+
+  Future<void> loadUserData() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      nickname = prefs.getString('nickname');
+      totalScore = prefs.getInt('totalScore') ?? 0;
+      totalPoint = prefs.getInt('totalPoint') ?? 0;
+    });
+  }
+
+  Future<void> saveUserData() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('nickname', nickname ?? '');
+    await prefs.setInt('totalScore', totalScore);
+    await prefs.setInt('totalPoint', totalPoint);
+  }
+
+  Future<void> promptNickname() async {
+    final controller = TextEditingController();
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('닉네임 설정'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 10,
+            decoration: const InputDecoration(
+              hintText: '닉네임을 입력하세요',
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () async {
+                final name = controller.text.trim();
+                if (name.isEmpty) return;
+
+                setState(() {
+                  nickname = name;
+                });
+
+                await saveUserData();
+                if (mounted) Navigator.of(dialogContext).pop();
+              },
+              child: const Text('확인'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  // ---------------- GAME STATE ----------------
   Timer? _timer;
   double currentTime = 0.0;
   bool running = false;
@@ -39,9 +101,31 @@ class _TimerGamePageState extends State<TimerGamePage> {
   String? gameMessage;
   Color gameMessageColor = Colors.white;
 
-  // ---------------- GAME LOGIC ----------------
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await loadUserData();
+      if (nickname == null || nickname!.trim().isEmpty) {
+        await promptNickname();
+      }
+    });
+  }
 
-  void startStop() {
+  // ---------------- SCORE LOGIC ----------------
+  int calcScore(double time) {
+    final absDiff = (time - targetSeconds).abs();
+
+    if (absDiff <= 0.005) return 1000;
+    if (absDiff <= 0.01) return 300;
+    if (absDiff <= 0.20) return 50;
+    if (absDiff <= 0.50) return 20;
+    if (absDiff <= 1.00) return 5;
+    return 0;
+  }
+
+  // ---------------- GAME LOGIC ----------------
+  void startStop() async {
     if (!running && remainingGames <= 0) {
       showSummaryAndRestartDialog();
       return;
@@ -53,11 +137,18 @@ class _TimerGamePageState extends State<TimerGamePage> {
 
       records.add(currentTime);
 
-      final (msg, color) = buildResultMessage(currentTime);
+      // 점수 반영
+      final earned = calcScore(currentTime);
+      currentGameScore += earned;
+      totalScore += earned;
+      // totalPoint += 추후 결제/이벤트 정책 생기면 바꾸면 됨)
+
+      final (msg, color) = buildResultMessage(currentTime, earned);
       gameMessage = msg;
       gameMessageColor = color;
 
       setState(() {});
+      await saveUserData();
 
       if (remainingGames == 0) {
         Future.delayed(const Duration(milliseconds: 150), () {
@@ -65,6 +156,12 @@ class _TimerGamePageState extends State<TimerGamePage> {
         });
       }
     } else {
+      // 시작 전 닉네임 체크 (혹시 비어있으면 강제로 받기)
+      if (nickname == null || nickname!.trim().isEmpty) {
+        await promptNickname();
+        if (nickname == null || nickname!.trim().isEmpty) return;
+      }
+
       currentTime = 0;
       gameMessage = null;
       running = true;
@@ -81,15 +178,11 @@ class _TimerGamePageState extends State<TimerGamePage> {
     }
   }
 
-  (String, Color) buildResultMessage(double time) {
+  (String, Color) buildResultMessage(double time, int earnedScore) {
     final diff = time - targetSeconds;
     final absDiff = diff.abs();
 
-    // 성공 판정: 정말 정확하게 (±0.005 이내)
-    if (absDiff < 0.005) {
-      return ('🎉 완벽! 정확히 ${targetSeconds}초!', Colors.greenAccent);
-    }
-
+    // 응원문구(원본 톤 유지)
     String vibe;
     if (absDiff <= 0.01) {
       vibe = '😱 0.01초급… 이건 다시 해야 돼요!!';
@@ -103,10 +196,16 @@ class _TimerGamePageState extends State<TimerGamePage> {
       vibe = '😅 아직 여유가 있어요! 다시 도전~';
     }
 
+    final scoreText = ' (+$earnedScore점)';
+
+    if (absDiff <= 0.005) {
+      return ('🎉 완벽! 정확히 ${targetSeconds}초급!$scoreText', Colors.greenAccent);
+    }
+
     if (diff > 0) {
-      return ('${absDiff.toStringAsFixed(2)}초 초과!  $vibe', Colors.orangeAccent);
+      return ('${absDiff.toStringAsFixed(2)}초 초과!  $vibe$scoreText', Colors.orangeAccent);
     } else {
-      return ('${absDiff.toStringAsFixed(2)}초 부족!  $vibe', Colors.orangeAccent);
+      return ('${absDiff.toStringAsFixed(2)}초 부족!  $vibe$scoreText', Colors.orangeAccent);
     }
   }
 
@@ -117,11 +216,11 @@ class _TimerGamePageState extends State<TimerGamePage> {
       running = false;
       gameMessage = null;
       records.clear();
+      currentGameScore = 0; // ✅ 이번 도전 점수는 새로 시작
     });
   }
 
   Future<void> countdownThenReset() async {
-    // 카운트다운 팝업
     int count = 3;
     await showDialog(
       context: context,
@@ -132,9 +231,8 @@ class _TimerGamePageState extends State<TimerGamePage> {
           count--;
           if (count <= 0) {
             t.cancel();
-            Navigator.of(dialogContext).pop(); // ✅ 여기서 dialogContext로 닫기
+            Navigator.of(dialogContext).pop();
           } else {
-            // 강제로 다시 그리게
             (dialogContext as Element).markNeedsBuild();
           }
         });
@@ -158,7 +256,6 @@ class _TimerGamePageState extends State<TimerGamePage> {
   }
 
   // ---------------- SETTINGS ----------------
-
   void openSettings() {
     int tempTarget = targetSeconds;
     int tempGames = maxGames;
@@ -254,11 +351,11 @@ class _TimerGamePageState extends State<TimerGamePage> {
                       running = false;
                       gameMessage = null;
                       records.clear();
+                      currentGameScore = 0; // ✅ 설정 변경 시 새 도전 시작
                     });
 
-                    Navigator.pop(context); // 설정창 닫기
+                    Navigator.pop(context);
 
-                    // ✅ 설정 완료 팝업(버그 수정: dialogContext로 닫기)
                     await showDialog(
                       context: this.context,
                       builder: (dialogContext) => AlertDialog(
@@ -266,7 +363,7 @@ class _TimerGamePageState extends State<TimerGamePage> {
                         content: Text('목표 ${targetSeconds}초 / ${maxGames}회로 설정합니다.'),
                         actions: [
                           ElevatedButton(
-                            onPressed: () => Navigator.of(dialogContext).pop(), // ✅ 핵심 수정
+                            onPressed: () => Navigator.of(dialogContext).pop(),
                             child: const Text('확인'),
                           ),
                         ],
@@ -283,7 +380,6 @@ class _TimerGamePageState extends State<TimerGamePage> {
   }
 
   // ---------------- SUMMARY DIALOG ----------------
-
   void showSummaryAndRestartDialog() {
     final title = '${targetSeconds}초를 잡아라  ${maxGames}회 도전결과';
 
@@ -301,7 +397,7 @@ class _TimerGamePageState extends State<TimerGamePage> {
     String extraMsg = '';
     if (records.isNotEmpty) {
       if (bestDiff <= 0.01) {
-        extraMsg = '😱 최고기록이 0.01초급… 이건 다시 해야 돼요!';
+        extraMsg = '😱 다 왔어! 진짜 0.01초급… 한 번만 더!';
       } else if (bestDiff <= 0.05) {
         extraMsg = '🔥 다 왔어요! 한 번만 더!';
       } else if (bestDiff <= 0.10) {
@@ -319,6 +415,22 @@ class _TimerGamePageState extends State<TimerGamePage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (nickname != null && nickname!.trim().isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '$nickname 님',
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+              ),
+            Text(
+              '🎯 도전 획득점수: $currentGameScore\n'
+              '🏆 누적점수: $totalScore\n'
+              '💰 누적포인트: $totalPoint',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 12),
+
             if (records.isEmpty) const Text('기록이 없습니다.'),
             if (records.isNotEmpty)
               ...records.asMap().entries.map((e) {
@@ -326,7 +438,7 @@ class _TimerGamePageState extends State<TimerGamePage> {
                 return Padding(
                   padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Text(
-                    '${e.key + 1}. ${e.value.toStringAsFixed(2)}초${isBest ? "  ⭐ BEST" : ""}',
+                    '${e.key + 1}회. ${e.value.toStringAsFixed(2)}초${isBest ? "  ⭐ BEST" : ""}',
                     style: TextStyle(
                       fontWeight: isBest ? FontWeight.bold : FontWeight.normal,
                       color: isBest ? Colors.deepOrange : null,
@@ -351,7 +463,7 @@ class _TimerGamePageState extends State<TimerGamePage> {
           ElevatedButton(
             onPressed: () async {
               Navigator.of(dialogContext).pop();
-              await countdownThenReset(); // ✅ 다시도전 = 카운트다운 후 리셋
+              await countdownThenReset();
             },
             child: const Text('다시도전'),
           ),
@@ -361,7 +473,6 @@ class _TimerGamePageState extends State<TimerGamePage> {
   }
 
   // ---------------- UI ----------------
-
   Widget gameCountIcons() {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -437,8 +548,7 @@ class _TimerGamePageState extends State<TimerGamePage> {
               ),
             ),
             const SizedBox(height: 6),
-            Text('목표: $targetSeconds초',
-                style: const TextStyle(color: Colors.white70)),
+            Text('목표: $targetSeconds초', style: const TextStyle(color: Colors.white70)),
             const SizedBox(height: 10),
             gameCountIcons(),
             const SizedBox(height: 30),
